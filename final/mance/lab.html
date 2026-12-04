@@ -1,0 +1,333 @@
+<!doctype html>
+<html lang="ko">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>NH MANCE LAB</title>
+<style>
+:root{font:16px system-ui;color:#172739;background:#f1f5f5}
+*{box-sizing:border-box}body{margin:0}header{background:#133138;color:white;padding:2.3rem max(1rem,calc((100% - 68rem)/2))}
+header p{color:#bde7df;margin:0}h1{margin:.3rem 0}h2{margin-top:0}h3{margin-bottom:.6rem}
+main{max-width:70rem;margin:auto;padding:1rem;display:grid;gap:1rem}
+section{background:white;border:1px solid #d6e1e0;border-radius:14px;padding:1.3rem}
+.grid{display:grid;gap:.8rem;grid-template-columns:repeat(auto-fit,minmax(155px,1fr))}
+label{display:grid;gap:.3rem;font-size:.88rem;font-weight:600}
+input,select,button,textarea{font:inherit;padding:.55rem;border:1px solid #9eb4b4;border-radius:7px;color:inherit;min-width:0}
+button{background:#136554;color:white;border:0;cursor:pointer}button:disabled{opacity:.65}
+summary{cursor:pointer;font-weight:600}details{margin:1rem 0}
+textarea{width:100%;display:block;margin:.6rem 0}pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#f1f5f5;padding:1rem}
+.cards>div{background:#edf5f3;padding:1rem;border-radius:8px}.cards strong{display:block;font-size:1.35rem;margin-top:.4rem}
+table{border-collapse:collapse;width:100%;font-size:.9rem}th,td{padding:.55rem;text-align:left;border-bottom:1px solid #dde7e6}
+.scroll{overflow:auto}.muted{color:#4f636a}.warning{color:#91370f}canvas{width:100%;height:170px}
+</style>
+<header><p>COMEX 구리선물 · HGH27 · 1계약</p><h1>NH MANCE LAB</h1><p>과거 데이터로 전략과 거래 보류 판단을 검증합니다.</p></header>
+<main>
+<section>
+<h2>전략 설계</h2>
+<form id="form">
+<div class="grid">
+<label>전략<select name="template"><option value="C">C · 시장 국면 적응형</option><option value="A">A · 추세추종</option><option value="B">B · 평균회귀</option></select></label>
+<label>프리셋<select id="preset"><option value="strict">진입 제한 강화형</option><option value="standard" selected>기본형</option><option value="relaxed">진입 제한 완화형</option><option value="custom" disabled>직접 설정</option></select></label>
+<label>초기자본 (USD)<input name="capital" type="number" min=".01" step="any" required></label>
+<label>거래당 위험 한도 (USD)<input name="trade_limit" type="number" min=".01" step="any" required></label>
+<label>일일 손실 한도 (USD)<input name="daily_limit" type="number" min=".01" step="any" required></label>
+</div>
+<p id="min-risk" class="muted"></p>
+<details id="advanced"><summary>상세 설정</summary><h3>지표와 매매 조건</h3><div id="strategy" class="grid"></div><h3>공통 위험관리와 비용</h3><div id="risk" class="grid"></div><h3>운영시간 (KST)</h3><div id="clocks" class="grid"></div></details>
+<h3>데이터와 기간 (KST)</h3>
+<div class="grid">
+<label>데이터 소스<select id="source"><option value="repository">저장소의 NH 시세 표본</option><option value="csv">HGH27 확정 5분봉 CSV</option><option value="nh">NH 모의 환경 시세 조회</option></select></label>
+<label id="csv-label" style="display:none">CSV 파일<input id="csv" type="file" accept=".csv,text/csv"></label>
+<label>워밍업 시작<input type="date" name="warmup" value="2026-10-05" required></label>
+<label>기준 시작<input type="date" name="base_first" value="2026-10-19" required></label>
+<label>기준 종료<input type="date" name="base_last" value="2026-10-30" required></label>
+<label>시험 시작<input type="date" name="test_first" value="2026-11-02" required></label>
+<label>시험 종료<input type="date" name="test_last" value="2026-11-06" required></label>
+</div>
+<p class="muted">CSV의 start 열에는 시간대가 포함된 봉 시작 시각을 넣어 주세요. 기준 기간은 2주를 기본으로 검토해 주세요.</p>
+<button id="run" type="submit" disabled>시뮬레이션 실행</button>
+<p id="status" role="status" aria-live="polite"></p>
+</form>
+</section>
+<section>
+<h2>저장된 실행</h2>
+<div class="grid"><label>기준 실행<select id="saved"></select></label><label>비교 실행<select id="other"></select></label></div>
+<p><button id="open" type="button">결과 열기</button> <button id="compare" type="button">두 실행 비교</button></p>
+<div id="comparison" class="scroll" hidden></div>
+</section>
+<section>
+<h2>실시간 가상 운용</h2>
+<p class="muted">저장된 백테스트의 설정과 기준 임계값으로 NH 실시간 호가를 받아 가상 체결합니다. 브라우저를 닫아도 로컬 서버가 실행 중이면 운용을 계속합니다.</p>
+<div class="grid"><label>설정과 임계값을 가져올 백테스트<select id="live-baseline"></select></label></div>
+<p><button type="button" id="live-start" disabled>실시간 운용 시작</button> <button type="button" id="live-stop" disabled>운용 중지</button></p>
+<p id="live-message" role="status"></p>
+<div id="live-cards" class="cards grid"></div>
+<details id="live-details" hidden><summary>가상 거래와 운용 기록</summary><div id="live-trades" class="scroll"></div><pre id="live-audit"></pre></details>
+</section>
+<section id="result" hidden>
+<h2>성과 리포트</h2><p id="quality"></p><p id="environment"></p>
+<div class="cards grid" id="performance"></div>
+<h3>누적 실현 자산</h3><canvas id="curve" width="900" height="180" role="img" aria-label="누적 실현 자산 추이"></canvas>
+<p class="muted">최대낙폭은 완료 거래의 실현손익을 기준으로 계산합니다.</p>
+<h3>거래비용 민감도</h3><div id="sensitivity" class="scroll"></div>
+<p class="muted">동일 체결 집합에 편도 슬리피지만 변경한 순손익입니다.</p>
+<h3>시장 국면과 청산 사유</h3><div id="market" class="scroll"></div>
+<h3>Shadow Trading</h3><div class="cards grid" id="shadow"></div><div id="shadow-groups" class="scroll"></div>
+<details><summary>실행 설정, 임계값 및 품질 기록</summary><pre id="audit"></pre></details>
+<details><summary>거래 및 후보 신호 기록</summary><div class="scroll" id="trade-log"></div><div class="scroll" id="signal-log"></div></details>
+<h3>외부 AI 분석용 프롬프트</h3>
+<label>분석 프롬프트<textarea id="prompt" rows="6" readonly></textarea></label>
+<button id="copy" type="button">프롬프트 복사</button> <span id="copy-status" role="status"></span>
+</section>
+</main>
+<script>
+"use strict";
+const get = id => document.getElementById(id);
+const form = get("form");
+const names = {
+ fast:"단기 EMA",slow:"장기 EMA",z_period:"Z-score 기간",z_entry:"Z 진입 기준",z_exit:"Z 청산 기준",
+ er_period:"ER 기간",er_low:"ER 하한 분위수 (%)",er_high:"ER 상한 분위수 (%)",atr_period:"ATR 기간",
+ vol_percentile:"고변동성 분위수 (%)",atr_multiple:"ATR 손절 배수",min_stop:"최소 손절 (틱)",
+ max_minutes:"최대 보유 (분)",max_entries:"하루 최대 진입",daily_multiple:"일일 손실 한도 배수",
+ slippage:"편도 슬리피지 (틱)",fee:"편도 수수료 (USD)",start:"운영 시작",cutoff:"신규 진입 마감",
+ force:"강제청산",end:"운영 종료",capital:"초기자본",trade_limit:"거래당 한도",daily_limit:"일일 한도",template:"전략"
+};
+const money = new Intl.NumberFormat("ko-KR", {style:"currency",currency:"USD"});
+const number = new Intl.NumberFormat("ko-KR", {maximumFractionDigits:2});
+const usd = value => value == null ? "N/A" : money.format(value);
+const num = value => value == null ? "N/A" : number.format(value);
+const pct = value => value == null ? "N/A" : num(value) + "%";
+const dateFields = ["warmup","base_first","base_last","test_first","test_last"];
+const setStatus = message => get("status").textContent = message;
+let config;
+
+async function json(path, options) {
+ const response = await fetch(path, options);
+ if (!response.headers.get("content-type")?.includes("application/json")) throw Error("서버 응답을 확인할 수 없습니다.");
+ const data = await response.json();
+ if (!response.ok) throw Error(data.error);
+ return data;
+}
+function field(parent, name, value, type, limits={}) {
+ const label = document.createElement("label");
+ label.textContent = names[name];
+ const input = Object.assign(document.createElement("input"), {name,value,type,required:true,...limits});
+ label.append(input);
+ get(parent).append(label);
+}
+function minimumRisk() {
+ const fields = form.elements;
+ const risk = config.tick_value * (Number(fields.min_stop.value) + 2 * Number(fields.slippage.value)) + 2 * Number(fields.fee.value);
+ const capital = Number(fields.capital.value);
+ get("min-risk").textContent = "최소 예상 거래 위험 " + usd(risk) +
+    (capital > 0 ? " · 초기자본의 " + pct(100 * risk / capital) : "") + " · 갭 발생 시 손실이 커질 수 있습니다.";
+}
+function applyPreset() {
+ config.presets[get("preset").value].forEach((value,i) => form.elements[config.preset_fields[i]].value = value);
+ minimumRisk();
+}
+function updatePreset() {
+ const key = Object.keys(config.presets).find(key => config.presets[key].every(
+   (value,i) => value === Number(form.elements[config.preset_fields[i]].value)));
+ get("preset").value = key || "custom";
+}
+function filterFields() {
+ const template = form.elements.template.value;
+ for (const [key, applies] of Object.entries({fast:"AC",slow:"AC",z_period:"BC",z_entry:"BC",z_exit:"BC"})) {
+   form.elements[key].parentElement.hidden = !applies.includes(template);
+   form.elements[key].parentElement.style.display = applies.includes(template) ? "" : "none";
+ }
+}
+function cards(id, entries) {
+ const box = get(id);
+ box.replaceChildren(...entries.map(([label,value]) => {
+   const card = document.createElement("div");
+   const strong = document.createElement("strong");
+   strong.textContent = value;
+   card.append(label, strong);
+   return card;
+ }));
+}
+function table(id, headers, rows) {
+ const element = document.createElement("table");
+ const heading = element.createTHead().insertRow();
+ for (const label of headers) heading.append(Object.assign(document.createElement("th"), {textContent:label}));
+ const body = element.createTBody();
+ for (const row of rows) {
+   const tr = body.insertRow();
+   for (const value of row) tr.insertCell().textContent = value ?? "N/A";
+ }
+ get(id).replaceChildren(element);
+}
+function grouped(label, data) {
+ return Object.entries(data).map(([key, m]) => [label, key, m.count, pct(m.win_pct), usd(m.net), usd(m.mean)]);
+}
+function curve(points) {
+ const canvas = get("curve"), ctx = canvas.getContext("2d");
+ const values = points.map(p => p.equity);
+ const low = values.reduce((a,b) => Math.min(a,b)), high = values.reduce((a,b) => Math.max(a,b));
+ ctx.clearRect(0,0,canvas.width,canvas.height);
+ ctx.strokeStyle = "#136554";
+ ctx.lineWidth = 3;
+ ctx.beginPath();
+ values.forEach((value,i) => {
+   const x = 10 + i * (canvas.width - 20) / Math.max(1, values.length - 1);
+   const y = canvas.height - 10 - (value - low) * (canvas.height - 20) / (high - low || 1);
+   if (i === 0) ctx.moveTo(x,y); else ctx.lineTo(x,y);
+ });
+ if (values.length === 1) ctx.lineTo(canvas.width - 10,canvas.height - 10);
+ ctx.stroke();
+ canvas.setAttribute("aria-label","누적 실현 자산. 최저 " + usd(low) + ", 최고 " + usd(high));
+}
+function display(run) {
+ const r = run.report, p = r.performance, s = r.shadow;
+ get("quality").textContent = run.status + " · 시험 " + run.quality.first.slice(0,16) + " ~ " +
+   run.quality.last.slice(0,16) + " KST · 확정봉 " + run.quality.test_bars + "개 · 기록 " + run.quality.issues.length + "건";
+ const e = r.environment;
+ get("environment").textContent = (e.high_vol_warning ? "시장 환경 변화 경고 · " : "") +
+   "고변동성 비중 " + pct(e.baseline.HIGH_VOL) + " → " + pct(e.test.HIGH_VOL);
+ get("environment").className = e.high_vol_warning ? "warning" : "muted";
+ cards("performance", [["순손익",usd(p.net)],["수익률",pct(p.return_pct)],["최대낙폭",usd(p.mdd) + " (" + pct(p.mdd_pct) + ")"],
+   ["완료 거래",p.count],["승률",pct(p.win_pct)],["평균 손익비",num(p.payoff)],["거래당 손익",usd(p.mean)],["거래비용",usd(p.cost)]]);
+ curve(r.equity);
+ table("sensitivity",["편도 슬리피지 (틱)","순손익"],Object.entries(r.sensitivity).map(([ticks,net]) => [ticks,usd(net)]));
+ const headers = ["분류","조건","거래 수","승률","순손익","거래당 손익"];
+ table("market",headers,[...grouped("국면",r.by_regime),...grouped("청산 사유",r.by_exit),...grouped("실제 전략",r.by_rule)]);
+ cards("shadow",[["전체 보류",s.held],["추적 대상",s.targets],["완료",s.completed],["완료율",pct(s.completion_pct)],
+   ["회피한 가상 손실",usd(s.avoided)],["놓친 가상 수익",usd(s.missed)],["보류 판단 순효과",usd(s.net_effect)]]);
+ table("shadow-groups",headers,[...grouped("보류 사유",s.by_reason),...grouped("국면",s.by_regime)]);
+ table("trade-log",["종류","신호","진입 시각","청산 봉","청산 사유","순손익"],
+   [...run.trades.map(t=>["기본",t.signal_id,t.entered,t.exit_bar,t.reason,usd(t.net)]),
+    ...run.shadow_trades.map(t=>["Shadow",t.signal_id,t.entered,t.exit_bar,t.reason,usd(t.net)])]);
+ table("signal-log",["신호","시각","전략","방향","주된 보류 사유","추가 사유","Shadow 상태"],
+   run.signals.map(s=>[s.id,s.at,s.rule,s.side===1?"매수":"매도",s.primary,s.additional.join(", "),s.shadow_status]));
+ get("audit").textContent = JSON.stringify({id:run.id,mode:run.mode,source:run.data_source,
+   sha256:run.data_sha256,settings:run.settings,periods:run.periods,thresholds:run.thresholds,
+   quality:run.quality,environment:e,shadow:s.states},null,2);
+ get("prompt").value = run.prompt;
+ get("copy-status").textContent = "";
+ get("result").hidden = false;
+}
+async function savedRuns(selected) {
+ const ids = await json("/runs");
+ for (const id of ["saved","other","live-baseline"]) {
+   const select = get(id), previous = select.value;
+   select.replaceChildren(new Option("실행 선택",""), ...ids.map(value=>new Option(value,value)));
+   select.value = (id === "saved" || id === "live-baseline") && selected ? selected : previous;
+ }
+}
+let liveActive = false;
+let liveCommand = false;
+function liveButtons() {
+ get("live-start").disabled = liveCommand || liveActive || !get("live-baseline").value;
+ get("live-stop").disabled = liveCommand || !liveActive;
+}
+get("live-baseline").onchange = liveButtons;
+async function refreshLive() {
+ const run = await json("/live");
+ liveActive = Boolean(run?.active);
+ liveButtons();
+ if (!run) return;
+ const p = run.performance || {}, s = run.shadow || {};
+ cards("live-cards", [["상태",run.status],["최근 확정봉 (KST)",run.last_bar?.slice(11,16) ?? "대기 중"],
+   ["시세 연결",run.stream ?? "연결 중"],["열린 기본 가상 포지션",run.open_positions?.filter(p=>!p.shadow).length ?? 0],
+   ["기본 완료 거래",p.count ?? 0],["실시간 가상 순손익",usd(p.net)],["Shadow 완료",s.completed ?? 0],
+   ["Shadow 보류 판단 효과",usd(s.net_effect)]]);
+ table("live-trades",["종류","신호","진입 시각","청산 시각","청산 사유","순손익"],
+   [...(run.trades || []).map(t=>["기본",t.signal_id,t.entered,t.exit_bar,t.reason,usd(t.net)]),
+    ...(run.shadow_trades || []).map(t=>["Shadow",t.signal_id,t.entered,t.exit_bar,t.reason,usd(t.net)])]);
+ get("live-audit").textContent = JSON.stringify({id:run.id, day:run.day, updated:run.updated, rest_ok:run.rest_ok,
+   open_positions:run.open_positions, signals:run.signals, events:run.events},null,2);
+ get("live-details").hidden = false;
+}
+async function commandLive(path, payload, message) {
+ liveCommand = true;
+ liveButtons();
+ try {
+   await json(path,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(payload)});
+   get("live-message").textContent = message;
+   await refreshLive();
+ } catch(error) { get("live-message").textContent = error.message; }
+ finally { liveCommand = false; liveButtons(); }
+}
+get("live-start").onclick = () => commandLive("/live",{calibration:get("live-baseline").value},"NH 실시간 시세 연결을 시작했습니다.");
+get("live-stop").onclick = () => commandLive("/live/stop",{},"중지를 요청했습니다. 현재 호가로 청산할 수 있는 가상 포지션을 정리합니다.");
+async function selectedRun(id) {
+ const value = get(id).value;
+ if (!value) throw Error("저장된 실행을 선택하세요.");
+ return json("/runs/" + value);
+}
+get("open").onclick = async () => {
+ try { display(await selectedRun("saved")); setStatus(""); } catch (error) { setStatus(error.message); }
+};
+get("compare").onclick = async () => {
+ try {
+   const [a,b] = await Promise.all([selectedRun("saved"),selectedRun("other")]);
+   const rows = [];
+   for (const [key, value] of Object.entries(a.settings)) {
+     if (value !== b.settings[key]) rows.push([names[key],value,b.settings[key]]);
+   }
+   for (const key of ["periods","data_sha256","version","mode","symbol"]) {
+     if (JSON.stringify(a[key]) !== JSON.stringify(b[key]))
+       rows.push([key,JSON.stringify(a[key]),JSON.stringify(b[key])]);
+   }
+   for (const [key,label,format] of [["net","순손익",usd],["return_pct","수익률",pct],["mdd","최대낙폭",usd],
+      ["count","거래 수",num],["win_pct","승률",pct],["payoff","평균 손익비",num],["cost","거래비용",usd]]) {
+     rows.push([label,format(a.report.performance[key]),format(b.report.performance[key])]);
+   }
+   rows.push(["Shadow 보류 판단 순효과",usd(a.report.shadow.net_effect),usd(b.report.shadow.net_effect)]);
+   table("comparison",["항목","기준 실행","비교 실행"],rows);
+   get("comparison").hidden = false;
+   setStatus("");
+ } catch (error) { setStatus(error.message); }
+};
+get("copy").onclick = async () => {
+ try {
+   await navigator.clipboard.writeText(get("prompt").value);
+   get("copy-status").textContent = "복사했습니다.";
+ } catch {
+   get("prompt").select();
+   get("copy-status").textContent = "선택된 텍스트를 복사하세요.";
+ }
+};
+get("source").onchange = () => {
+ const csv = get("source").value === "csv";
+ get("csv-label").style.display = csv ? "" : "none";
+ get("csv").required = csv;
+};
+form.onsubmit = async event => {
+ event.preventDefault();
+ const settings = Object.fromEntries(new FormData(form));
+ const periods = Object.fromEntries(dateFields.map(key=>[key,settings[key]]));
+ const source = get("source").value;
+ get("run").disabled = true;
+ setStatus("시뮬레이션 실행 중…");
+ try {
+   const csv = source === "csv" ? await get("csv").files[0].text() : undefined;
+   const run = await json("/runs",{method:"POST",headers:{"Content-Type":"application/json"},
+                                   body:JSON.stringify({source,csv,settings,periods})});
+   display(run);
+   await savedRuns(run.id);
+   liveButtons();
+   setStatus("실행을 저장했습니다.");
+   get("result").scrollIntoView();
+ } catch (error) { setStatus(error.message); }
+ finally { get("run").disabled = false; }
+};
+async function initialize() {
+ config = await json("/config");
+ for (const [key,[value,min,max,step]] of Object.entries(config.fields))
+   field(["fast","slow","z_period","z_entry","z_exit","er_period","er_low","er_high","atr_period"].includes(key) ? "strategy" : "risk",
+         key,value,"number",{min,max:max ?? "",step:step || "any"});
+ for (const [key,value] of Object.entries(config.clocks)) field("clocks",key,value,"time");
+ get("preset").onchange = applyPreset;
+ form.addEventListener("input",() => {minimumRisk();updatePreset();filterFields();});
+ minimumRisk();
+ filterFields();
+ await savedRuns();
+ await refreshLive();
+ window.setInterval(() => refreshLive().catch(error => get("live-message").textContent = error.message),5000);
+ get("run").disabled = false;
+}
+initialize().catch(error => setStatus(error.message));
+</script>
+</html>
