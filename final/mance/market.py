@@ -18,13 +18,15 @@ at_end = legacy.at_end
 parse_bar = legacy.parse_bar
 
 
-def connect(env_file, **session_options):
+def connect(env_file, *, credentials=None, **session_options):
     import os
 
-    load_env_file(env_file)
     environment = "paper"
     prefix = "NH_PAPER_OVERSEAS_APP_"
-    key, secret = (os.environ.get(prefix + name, "").strip() for name in ("KEY", "SECRET"))
+    if credentials is None:
+        load_env_file(env_file)
+        credentials = tuple(os.environ.get(prefix + name, "").strip() for name in ("KEY", "SECRET"))
+    key, secret = credentials
     if not key or not secret:
         raise ValueError(f"Set {prefix}KEY and {prefix}SECRET in {env_file}")
     config = EnvironmentConfig(environment, DEFAULT_BASE_URLS[environment],

@@ -5,9 +5,9 @@ import json
 from dataclasses import asdict
 from datetime import datetime, timedelta
 
-from .lab import (SHADOW_REASONS, SYMBOL, TICK_VALUE, classification,
+from .lab import (SHADOW_REASONS, SYMBOL, TICK_VALUE, chart_bar, classification,
                   close_at, condition, entry_reasons, indicator_rows, metrics,
-                  position_at, settings, stop_ticks, strategy_should_exit)
+                  position_at, settings, shadow_report, stop_ticks, strategy_name, strategy_should_exit)
 from week05.copper.strategy import Costs, KST, STEP
 
 REST_INTERVAL = timedelta(seconds=5)
@@ -27,6 +27,21 @@ class Session:
         self.stream_state = "connecting"
         self.rest_ok = False
         self.observed_live_bars = 0
+        self.bars = {}
+        self.forming_bar = None
+        self.last_tick = None
+
+    def record_tick(self, tick):
+        if self.last_tick == tick.received:
+            return
+        self.last_tick = tick.received
+        at = boundary(tick.received).isoformat()
+        price = tick.price
+        if not self.forming_bar or self.forming_bar["at"] != at:
+            self.forming_bar = dict(at=at, open=price, high=price, low=price, close=price, forming=True)
+        else:
+            bar = self.forming_bar
+            bar.update(high=max(bar["high"], price), low=min(bar["low"], price), close=price)
 
     def write(self, kind, **details):
         self.events.append(dict(kind=kind, at=datetime.now(KST).isoformat(), **details))
@@ -67,7 +82,8 @@ class Session:
         signal.update(primary=reasons[0] if reasons else None, additional=reasons[1:])
         self.signals.append(signal)
         shadow = bool(reasons)
-        if shadow and signal["primary"] not in SHADOW_REASONS:
+        if shadow and ({"HOLD_STALE", "HOLD_DATA", "HOLD_ENTRY_TIME"}.intersection(reasons)
+                       or signal["primary"] not in SHADOW_REASONS | {"HOLD_SPREAD"}):
             return
         reference = quote.ask if signal["side"] == 1 else quote.bid
         self.positions.append(position_at(signal, now, reference, self.costs, shadow))
@@ -106,17 +122,15 @@ class Session:
     def snapshot(self):
         pending = [dict(id=p.signal["id"], shadow=p.shadow, side=p.signal["side"],
                         fill=p.fill, stop=p.stop, entered=p.entered.isoformat()) for p in self.positions]
-        shadow_net = [trade["net"] for trade in self.shadow_trades]
-        avoided = -sum(net for net in shadow_net if net < 0)
-        missed = sum(net for net in shadow_net if net > 0)
         return dict(mode="live_virtual", symbol=SYMBOL, day=self.day.isoformat(),
                     updated=datetime.now(KST).isoformat(), status=self.state,
                     stream=self.stream_state, rest_ok=self.rest_ok,
                     observed_live_bars=self.observed_live_bars,
                     last_bar=self.last.isoformat() if self.last else None,
                     open_positions=pending, performance=metrics(self.trades),
-                    shadow=dict(completed=len(shadow_net), avoided=avoided, missed=missed,
-                                net_effect=avoided - missed),
+                    bars=list(self.bars.values()),
+                    forming_bar=self.forming_bar,
+                    shadow=shadow_report(self.shadow_trades, self.signals),
                     signals=self.signals, trades=self.trades, shadow_trades=self.shadow_trades,
                     events=self.events, thresholds=self.limits,
                     settings={key: value.isoformat() if hasattr(value, "isoformat") else value
@@ -133,7 +147,7 @@ def boundary(now):
     return now.replace(minute=now.minute // 5 * 5, second=0, microsecond=0)
 
 
-async def operate(file, setup, env_file, stamp, stop_file=None):
+async def operate(publish, setup, env_file, stamp, stop_file, deadline, credentials):
     from .market import connect, fetch_bars, quote_symbol
     from week05.copper.live import Feed
 
@@ -147,7 +161,7 @@ async def operate(file, setup, env_file, stamp, stop_file=None):
         raise ValueError("오늘 신규 진입 시간이 지났습니다. 다음 운용일에 시작하세요.")
     run = Session(cfg, setup["thresholds"], day)
     run.write("LIVE_STARTED", calibration_id=setup["id"])
-    save(file, run.snapshot())
+    publish(run.snapshot())
     connection = poll = websocket = None
     stop = asyncio.Event()
 
@@ -158,6 +172,9 @@ async def operate(file, setup, env_file, stamp, stop_file=None):
     class MarketFeed(Feed):
         def data(self, message):
             super().data(message)
+            tick = self.ticks.get(SYMBOL)
+            if tick:
+                run.record_tick(tick)
             at = datetime.now(KST)
             run.on_quote(at, self.quote(SYMBOL, at))
 
@@ -165,10 +182,13 @@ async def operate(file, setup, env_file, stamp, stop_file=None):
             super().status(event, detail)
             run.stream_state = event
 
+    stage = "NH_CONNECTION_SETUP_ERROR"
     try:
-        connection = await asyncio.to_thread(connect, env_file, timeout=20)
+        connection = await asyncio.to_thread(connect, env_file, credentials=credentials, timeout=20)
+        stage = "NH_SYMBOL_LOOKUP_ERROR"
         code = await asyncio.to_thread(quote_symbol, SYMBOL, "FCME")
         lookback = day - timedelta(days=7)
+        stage = "NH_HISTORY_ERROR"
         # Earlier bars initialize the live indicator stream, independent of baseline calibration.
         history = await asyncio.to_thread(fetch_bars, SYMBOL, "FCME", lookback, day, stamp)
         history = {bar.start: bar for bar in history}
@@ -176,20 +196,24 @@ async def operate(file, setup, env_file, stamp, stop_file=None):
         if len(history) < warmup:
             raise ValueError("실시간 지표 워밍업에 필요한 최근 확정봉이 부족합니다.")
         now = datetime.now(KST)
+        run.bars.update((bar.start, chart_bar(bar)) for bar in history.values()
+                        if bar.start.date() == day and bar.start.time() >= cfg["start"])
         for bar, row in indicator_rows(sorted(history.values(), key=lambda b: b.start), cfg):
             run.observe(bar, row, now, None, actionable=False)
+        stage = "NH_STREAM_ERROR"
         feed = MarketFeed({code: SYMBOL}, connection, Quotes(), run)
         websocket = asyncio.create_task(feed.stream.run(stop))
         started = next_poll = next_save = now
         opening = datetime.combine(day, cfg["start"], KST)
+        forced = datetime.combine(day, cfg["force"], KST)
         observed_boundary = None
         while True:
             now = datetime.now(KST)
-            if now.date() != day or now.time() > cfg["end"]:
-                break
-            if stop_file is not None and stop_file.exists():
+            if stop_file.exists() or now >= deadline:
                 run.on_quote(now, feed.quote(SYMBOL, now), shutdown=True)
-                run.write("STOP_REQUESTED")
+                run.write("STOP_REQUESTED" if stop_file.exists() else "WINDOW_ENDED")
+                break
+            if now.date() != day or now.time() > cfg["end"]:
                 break
             if websocket.done():
                 run.write("WS_STOPPED")
@@ -197,10 +221,15 @@ async def operate(file, setup, env_file, stamp, stop_file=None):
                 break
             quote = feed.quote(SYMBOL, now)
             run.on_quote(now, quote)
-            if now.time() >= cfg["force"] and not run.positions:
-                break
+            if now >= forced and not run.positions:
+                last_exit = max((datetime.fromisoformat(trades[-1]["exit_bar"])
+                                 for trades in (run.trades, run.shadow_trades) if trades),
+                                default=None)
+                if (last_exit is None or boundary(last_exit) in run.bars
+                        or now > boundary(last_exit) + STEP + SIGNAL_MAX_AGE):
+                    break
             bar_boundary = boundary(now)
-            if (opening < bar_boundary < datetime.combine(day, cfg["force"], KST)
+            if (opening < bar_boundary < forced
                     and now > bar_boundary + SIGNAL_MAX_AGE
                     and observed_boundary != bar_boundary
                     and (run.last is None or run.last < bar_boundary)):
@@ -208,20 +237,21 @@ async def operate(file, setup, env_file, stamp, stop_file=None):
                     run.write("BAR_DELAY", bar_end=bar_boundary.isoformat())
                 run.rest_ok = False
                 run.gap = True
-            if poll is None and now >= next_poll and observed_boundary != bar_boundary and now.time() < cfg["force"]:
+            if poll is None and now >= next_poll and observed_boundary != bar_boundary:
                 poll = asyncio.create_task(asyncio.to_thread(fetch_bars, SYMBOL, "FCME", day, day,
                                                             stamp, now=now))
                 next_poll = now + REST_INTERVAL
             if poll is not None and poll.done():
                 try:
                     latest = poll.result()
-                except Exception:
+                except Exception as exc:
                     run.rest_ok = False
-                    run.write("REST_BAR_ERROR")
+                    run.write("REST_BAR_ERROR", error_type=type(exc).__name__)
                 else:
                     old_last = run.last
                     corrections = any(bar.start in history and history[bar.start] != bar for bar in latest)
                     history.update((bar.start, bar) for bar in latest)
+                    run.bars.update((bar.start, chart_bar(bar)) for bar in latest)
                     run.rest_ok = any(bar.end == bar_boundary for bar in latest)
                     if run.rest_ok:
                         observed_boundary = bar_boundary
@@ -235,22 +265,22 @@ async def operate(file, setup, env_file, stamp, stop_file=None):
                             continue
                         if old_last is not None and max(old_last, opening) < bar.start and bar.start.date() == day:
                             run.gap = True
-                        actionable = (not corrections and bar.end == bar_boundary and
+                        actionable = (now < forced and not corrections and bar.end == bar_boundary and
                                       started < bar.end <= now <= bar.end + SIGNAL_MAX_AGE)
                         run.observe(bar, row, now, feed.tradable(SYMBOL, now), actionable=actionable)
                 poll = None
             run.state = "RUNNING" if run.rest_ok and feed.tradable(SYMBOL, now) else "PAUSED"
             if now >= next_save:
-                save(file, run.snapshot())
+                publish(run.snapshot())
                 next_save = now + REST_INTERVAL
             await asyncio.sleep(.25)
     except asyncio.CancelledError:
         run.write("STOP_REQUESTED")
         run.state = "INCOMPLETE"
         raise
-    except Exception:
+    except Exception as exc:
         run.state = "FAILED"
-        run.write("LIVE_SETUP_OR_RUNTIME_ERROR")
+        run.write(stage, error_type=type(exc).__name__)
         raise ValueError("NH 실시간 세션 오류. 모의 환경 인증 설정, 시세 접근 및 저장 기록을 확인하세요.") from None
     finally:
         if poll is not None:
@@ -266,4 +296,63 @@ async def operate(file, setup, env_file, stamp, stop_file=None):
         for pos in run.positions:
             if pos.shadow:
                 pos.signal["shadow_status"] = "SHADOW_INCOMPLETE"
-        save(file, run.snapshot())
+        publish(run.snapshot())
+
+
+async def operate_week(file, setup, env_file, stamp, started, credentials):
+    cfg = settings(setup["settings"])
+    name = strategy_name(setup["settings"])
+    deadline = started + timedelta(days=7)
+    stop_file = file.with_suffix(".stop")
+    days = {}
+    active_day = None
+    waiting = False
+
+    def publish(status):
+        sessions = list(days.values())
+        combined = {key: [item for session in sessions for item in session[key]]
+                    for key in ("bars", "signals", "trades", "shadow_trades", "events")}
+        latest = days.get(active_day, {})
+        save(file, dict(**combined, mode="live_virtual", symbol=SYMBOL, status=status, name=name,
+                        updated=datetime.now(KST).isoformat(), started=started.isoformat(),
+                        deadline=deadline.isoformat(), calibration=setup["id"], day=active_day,
+                        sessions=[dict(day=session["day"], status=session["status"],
+                                       open_count=len(session["open_positions"]))
+                                  for session in sessions],
+                        last_bar=next((session["last_bar"] for session in reversed(sessions)
+                                       if session["last_bar"]), None),
+                        stream=latest.get("stream") if status in ("RUNNING", "PAUSED") else None,
+                        forming_bar=latest.get("forming_bar") if status in ("RUNNING", "PAUSED") else None,
+                        rest_ok=latest.get("rest_ok"), open_positions=latest.get("open_positions", []),
+                        performance=metrics(combined["trades"]),
+                        shadow=shadow_report(combined["shadow_trades"], combined["signals"])))
+
+    def update(snapshot):
+        days[snapshot["day"]] = snapshot
+        publish("PAUSED" if snapshot["status"] == "PAUSED" else "RUNNING")
+
+    while not stop_file.exists():
+        now = datetime.now(KST)
+        if now >= deadline:
+            break
+        active_day = now.date().isoformat()
+        opening = datetime.combine(now.date(), cfg["start"], KST)
+        if now.weekday() < 5 and opening <= now and now.time() < cfg["cutoff"] and active_day not in days:
+            waiting = False
+            try:
+                await operate(update, setup, env_file, stamp, stop_file, deadline, credentials)
+            except ValueError:
+                if active_day not in days:
+                    raise
+        else:
+            if not waiting:
+                publish("WAITING")
+                waiting = True
+            await asyncio.sleep(5)
+    active_day = None
+    if stop_file.exists() and not any(day["open_positions"] for day in days.values()):
+        publish("STOPPED")
+    elif not stop_file.exists() and days and all(day["status"] == "COMPLETED" for day in days.values()):
+        publish("COMPLETED")
+    else:
+        publish("INCOMPLETE")

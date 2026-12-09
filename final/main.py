@@ -2,15 +2,14 @@
 
 import argparse
 import asyncio
-import csv
 import hashlib
-import io
 import json
 import re
 import subprocess
 import sys
 from dataclasses import asdict
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
+from math import isfinite
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from uuid import uuid4
@@ -22,29 +21,12 @@ if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
 
 from mance.lab import (CLOCKS, FIELDS, MULTIPLIER, PRESETS, PRESET_FIELDS,
-                        SYMBOL, TICK_VALUE, settings, simulate)
-from week05.copper.strategy import Bar, KST
+                        SYMBOL, TICK_VALUE, settings, simulate, strategy_name)
+from week05.copper.strategy import KST
 
 RUNS = ROOT / "results" / "lab-runs"
 LIVE_RUNS = RUNS / "live"
 ASSETS = ROOT / "mance"
-FIELDS_IN = ("start", "open", "high", "low", "close", "volume")
-
-
-def read_csv(source):
-    reader = csv.DictReader(io.StringIO(source.lstrip("\ufeff")))
-    if not set(FIELDS_IN).issubset(reader.fieldnames or ()):
-        raise ValueError("CSV 열은 start, open, high, low, close, volume이 필요합니다.")
-    bars = []
-    for line, row in enumerate(reader, 2):
-        try:
-            if row.get("symbol") not in (None, "", SYMBOL):
-                raise ValueError("HGH27")
-            bars.append(Bar(datetime.fromisoformat(row["start"]),
-                            *(float(row[key]) for key in FIELDS_IN[1:5]), int(row["volume"])))
-        except (TypeError, ValueError, OverflowError):
-            raise ValueError(f"CSV {line}행의 상품, 시간대 또는 OHLCV 값을 확인하세요.") from None
-    return bars
 
 
 def prompt(run):
@@ -64,36 +46,28 @@ def prompt(run):
 
 
 def run_request(payload, *, env_file, bar_stamp):
+    if payload.get("source", "nh") != "nh":
+        raise ValueError("백테스트는 NH 모의 환경 시세만 사용합니다.")
     cfg = settings(payload["settings"])
     warm, base_first, base_last, first, last = (
         date.fromisoformat(payload["periods"][key])
         for key in ("warmup", "base_first", "base_last", "test_first", "test_last"))
     if not warm < base_first <= base_last < first <= last:
         raise ValueError("워밍업, 기준 기간, 시험 기간을 시간순으로 입력하세요.")
-    if payload["source"] == "repository":
-        rows = json.loads((REPO / "week05" / "results" / "period-studies" / "raw" / "results.json")
-                          .read_text(encoding="utf-8"))[SYMBOL]
-        bars = [Bar(datetime.fromisoformat(row["start"]),
-                    *(float(row[key]) for key in FIELDS_IN[1:5]), int(row["volume"])) for row in rows]
-    elif payload["source"] == "csv":
-        bars = read_csv(payload["csv"])
-    elif payload["source"] == "nh":
+    try:
+        from mance.market import connect, fetch_bars
+        session = connect(env_file, timeout=20)
         try:
-            from mance.market import connect, fetch_bars
-            session = connect(env_file, timeout=20)
-            try:
-                bars = fetch_bars(SYMBOL, "FCME", warm, last, bar_stamp)
-            finally:
-                session.close()
-        except Exception:
-            raise ValueError("NH 모의 환경의 시세 조회에 실패했습니다. 인증 설정과 연결을 확인하세요.") from None
-    else:
-        raise ValueError("데이터 소스를 선택하세요.")
+            bars = fetch_bars(SYMBOL, "FCME", warm, last, bar_stamp)
+        finally:
+            session.close()
+    except Exception:
+        raise ValueError("NH 모의 환경의 시세 조회에 실패했습니다. 인증 설정과 연결을 확인하세요.") from None
     run = simulate(bars, cfg, warm, (base_first, base_last), (first, last))
     selected = sorted((bar for bar in bars if warm <= bar.start.date() <= last
                        and bar.end <= datetime.now(KST)), key=lambda b: b.start)
     data = json.dumps([asdict(bar) for bar in selected], default=str, separators=(",", ":"))
-    run.update(id=uuid4().hex, data_source=payload["source"],
+    run.update(id=uuid4().hex, name=strategy_name(run["settings"]), data_source="nh",
                data_sha256=hashlib.sha256(data.encode()).hexdigest())
     run["prompt"] = prompt(run)
     RUNS.mkdir(parents=True, exist_ok=True)
@@ -110,22 +84,48 @@ def saved_run(run_id):
     path = RUNS / f"{run_id}.json"
     if not path.is_file():
         raise ValueError("선택한 기준 실행을 찾을 수 없습니다.")
-    return json.loads(path.read_text(encoding="utf-8"))
+    run = json.loads(path.read_text(encoding="utf-8"))
+    run["name"] = strategy_name(run["settings"])
+    return run
+
+
+def check_calibration(run, today):
+    try:
+        baseline_end = date.fromisoformat(run["periods"]["baseline"][1])
+        limits = run["thresholds"]
+        values = [limits[key] for key in ("er_low", "er_high", "high_vol", "market_budget", "daily_limit")]
+        medians = limits["atr_medians"]
+        if not medians or not all(isfinite(value) for value in values) or not all(
+                isfinite(value) and value > 0 for value in medians.values()):
+            raise ValueError
+    except (KeyError, IndexError, TypeError, ValueError, AttributeError, OverflowError):
+        raise ValueError("운용에 필요한 기준 데이터가 있는 저장된 백테스트를 선택하세요.") from None
+    if baseline_end >= today:
+        raise ValueError("오늘보다 앞선 기준 기간의 실행을 선택하세요.")
 
 
 def live_worker(args):
-    from mance.lab_live import operate, save
+    from mance.lab_live import operate_week, save
 
     file = LIVE_RUNS / f"{args.live_id}.json"
+    stage = "LIVE_INPUT_ERROR"
     try:
-        asyncio.run(operate(file, saved_run(args.calibration), args.env_file, args.bar_stamp,
-                            file.with_suffix(".stop")))
-    except (OSError, ValueError, ImportError):
         current = json.loads(file.read_text(encoding="utf-8"))
-        if current["status"] == "READY":
-            current.update(status="FAILED", updated=datetime.now(KST).isoformat(),
-                           events=[{"kind": "LIVE_SETUP_ERROR"}])
-            save(file, current)
+        credentials = tuple(json.load(sys.stdin)) if args.live_credentials else None
+        setup = saved_run(args.calibration)
+        stage = "LIVE_DEPENDENCY_ERROR"
+        from mance import market
+        from week05.copper import live
+
+        stage = "LIVE_WORKER_ERROR"
+        asyncio.run(operate_week(file, setup, args.env_file, args.bar_stamp,
+                                 datetime.fromisoformat(current["started"]), credentials))
+    except Exception as exc:
+        current = json.loads(file.read_text(encoding="utf-8"))
+        current.update(status="FAILED", updated=datetime.now(KST).isoformat())
+        current.setdefault("events", []).append(dict(kind=stage, at=current["updated"],
+                                                       error_type=type(exc).__name__))
+        save(file, current)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -155,8 +155,26 @@ class Handler(BaseHTTPRequestHandler):
             self.json(dict(fields=FIELDS, clocks=CLOCKS, presets=PRESETS,
                            preset_fields=PRESET_FIELDS, tick_value=TICK_VALUE, multiplier=MULTIPLIER))
         elif self.path == "/runs":
-            self.json([p.stem for p in sorted(RUNS.glob("*.json"),
-                                             key=lambda p: p.stat().st_mtime, reverse=True)])
+            runs = []
+            today = datetime.now(KST).date()
+            for path in sorted(RUNS.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True):
+                try:
+                    run = saved_run(path.stem)
+                    if (run.get("mode") != "historical"
+                            or not {"performance", "shadow"} <= run.get("report", {}).keys()
+                            or not run.get("periods", {}).get("test")):
+                        continue
+                except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                    continue
+                try:
+                    check_calibration(run, today)
+                    eligible = True
+                except ValueError:
+                    eligible = False
+                runs.append(dict(id=run["id"], name=run["name"], period=run["periods"]["test"],
+                                 live_eligible=eligible,
+                                 saved_at=datetime.fromtimestamp(path.stat().st_mtime, KST).isoformat()))
+            self.json(runs)
         elif self.path == "/live":
             latest = max(LIVE_RUNS.glob("*.json"), key=lambda p: p.stat().st_mtime, default=None)
             if latest is None:
@@ -165,14 +183,13 @@ class Handler(BaseHTTPRequestHandler):
                 run = json.loads(latest.read_text(encoding="utf-8"))
                 active = getattr(self.server, "live_process", None)
                 running = active is not None and active.poll() is None
-                if not running and run["status"] in ("READY", "RUNNING", "PAUSED"):
+                if not running and run["status"] in ("READY", "WAITING", "RUNNING", "PAUSED"):
                     run["status"] = "INCOMPLETE"
                 self.json(dict(run, id=latest.stem, active=running))
         elif re.fullmatch(r"/runs/[0-9a-f]{32}", self.path):
-            path = RUNS / (self.path.rsplit("/", 1)[-1] + ".json")
-            if path.is_file():
-                self.reply(path.read_bytes(), "application/json; charset=utf-8")
-            else:
+            try:
+                self.json(saved_run(self.path.rsplit("/", 1)[-1]))
+            except (OSError, ValueError, KeyError, TypeError):
                 self.send_error(404)
         else:
             self.send_error(404)
@@ -215,25 +232,37 @@ class Handler(BaseHTTPRequestHandler):
             raise ValueError("이미 실시간 운용이 진행 중입니다.")
         run = saved_run(request.get("calibration"))
         now = datetime.now(KST)
-        cfg = settings(run["settings"])
-        if date.fromisoformat(run["periods"]["baseline"][1]) >= now.date():
-            raise ValueError("오늘보다 앞선 기준 기간의 실행을 선택하세요.")
-        if now.time() >= cfg["cutoff"]:
-            raise ValueError("오늘 신규 진입 시간이 지났습니다. 다음 운용일에 시작하세요.")
+        check_calibration(run, now.date())
+        credentials = [request.get("app_key", ""), request.get("app_secret", "")]
+        if any(not isinstance(value, str) or len(value) > 4096 for value in credentials):
+            raise ValueError("NH 앱 키와 Secret을 확인하세요.")
+        credentials = [value.strip() for value in credentials]
+        if any(credentials) and not all(credentials):
+            raise ValueError("NH 앱 키와 Secret을 모두 입력하세요.")
+        use_credentials = all(credentials)
         LIVE_RUNS.mkdir(parents=True, exist_ok=True)
         run_id = uuid4().hex
         file = LIVE_RUNS / f"{run_id}.json"
-        file.write_text(json.dumps(dict(status="READY", day=now.date().isoformat(),
-                                        updated=now.isoformat(), events=[])), encoding="utf-8")
+        initial = dict(status="READY", started=now.isoformat(),
+                       name=strategy_name(run["settings"]), calibration=run["id"],
+                       deadline=(now + timedelta(days=7)).isoformat(),
+                       updated=now.isoformat(), events=[])
+        file.write_text(json.dumps(initial), encoding="utf-8")
         try:
+            command = [sys.executable, str(Path(__file__).resolve()), "--live-id", run_id,
+                       "--calibration", run["id"], "--env-file", str(self.server.env_file.resolve()),
+                       "--bar-stamp", self.server.bar_stamp]
+            if use_credentials:
+                command.append("--live-credentials")
             self.server.live_process = subprocess.Popen(
-                [sys.executable, str(Path(__file__).resolve()), "--live-id", run_id,
-                 "--calibration", run["id"], "--env-file", str(self.server.env_file.resolve()),
-                 "--bar-stamp", self.server.bar_stamp],
-                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                command, stdin=subprocess.PIPE if use_credentials else subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            if use_credentials:
+                with self.server.live_process.stdin as pipe:
+                    pipe.write(json.dumps(credentials).encode("ascii"))
         except OSError:
-            file.write_text(json.dumps(dict(status="FAILED", updated=now.isoformat(), events=[])),
+            file.write_text(json.dumps(dict(initial, status="FAILED")),
                             encoding="utf-8")
             raise
         self.server.live_file = file
@@ -247,6 +276,7 @@ def main():
     parser.add_argument("--bar-stamp", choices=("start", "end"), default="start")
     parser.add_argument("--live-id", help=argparse.SUPPRESS)
     parser.add_argument("--calibration", help=argparse.SUPPRESS)
+    parser.add_argument("--live-credentials", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if (ROOT / ".deps").is_dir():
         sys.path.append(str(ROOT / ".deps"))

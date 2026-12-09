@@ -13,7 +13,7 @@ from .indicators import IndicatorSeries
 SYMBOL = "HGH27"
 TICK_VALUE = 12.50
 MULTIPLIER = 25_000
-VERSION = "1.0"
+VERSION = "1.1"
 # default, minimum, maximum, increment (zero means unrestricted)
 FIELDS = {
     "fast": (9, 3, 20, 1), "slow": (21, 10, 60, 1),
@@ -30,7 +30,9 @@ CLOCKS = dict(start="17:00", cutoff="22:20", force="22:45", end="23:30")
 PRESETS = {"strict": (85, 3, 2, 45), "standard": (90, 5, 3, 60),
            "relaxed": (95, 7, 4, 90)}
 PRESET_FIELDS = ("vol_percentile", "max_entries", "daily_multiple", "max_minutes")
-SHADOW_REASONS = {"HOLD_DAILY_LOSS", "HOLD_MAX_TRADES", "HOLD_HIGH_VOL", "HOLD_BUDGET"}
+PRESET_NAMES = {"strict": "강화형", "standard": "기본형", "relaxed": "완화형"}
+SHADOW_REASONS = {"HOLD_POSITION", "HOLD_DAILY_LOSS", "HOLD_MAX_TRADES",
+                  "HOLD_HIGH_VOL", "HOLD_BUDGET"}
 
 
 def settings(raw):
@@ -70,6 +72,16 @@ def settings(raw):
     if result["template"] not in ("A", "B", "C"):
         raise ValueError("전략은 A, B, C 중 선택하세요.")
     return result
+
+
+def strategy_name(raw):
+    cfg = settings(raw)
+    values = tuple(cfg[key] for key in PRESET_FIELDS)
+    preset = next((PRESET_NAMES[key] for key, preset in PRESETS.items() if preset == values), "직접설정")
+    ema = f"EMA{cfg['fast']}~{cfg['slow']}"
+    zscore = f"Z{cfg['z_period']}"
+    indicator = {"A": ema, "B": zscore, "C": f"{ema}+{zscore}"}[cfg["template"]]
+    return f"{cfg['template']}/{preset}/{indicator}/ATR{cfg['atr_multiple']:g}"
 
 
 def percentile(values, percent):
@@ -346,8 +358,14 @@ def simulate(bars, cfg, warmup, baseline, test):
                 quality=dict(test_bars=len(test_rows), baseline_bars=len(base_rows),
                              first=test_rows[0][0].start.isoformat(),
                              last=test_rows[-1][0].end.isoformat(), issues=issues),
+                bars=[chart_bar(bar) for bar, _ in test_rows],
                 signals=signals, trades=trades, shadow_trades=shadow_trades,
                 report=report(trades, shadow_trades, signals, base_rows, test_rows, cfg, limits))
+
+
+def chart_bar(bar):
+    return dict(at=bar.start.isoformat(), open=bar.open, high=bar.high,
+                low=bar.low, close=bar.close)
 
 
 def divide(n, d):
@@ -384,6 +402,20 @@ def mix(rows, cfg, limits):
             for name in ("HIGH_VOL", "TREND", "RANGE", "NEUTRAL")}
 
 
+def shadow_report(shadow, signals):
+    states = Counter(s["shadow_status"] for s in signals if "shadow_status" in s)
+    targets = sum(states.values())
+    avoided = -sum(t["net"] for t in shadow if t["net"] < 0)
+    missed = sum(t["net"] for t in shadow if t["net"] > 0)
+    return dict(held=sum((s["primary"] or "").startswith("HOLD_") for s in signals),
+                targets=targets, completed=len(shadow),
+                completion_pct=divide(100 * len(shadow), targets),
+                avoided=avoided, missed=missed, net_effect=avoided - missed,
+                loss_pct=divide(100 * sum(t["net"] < 0 for t in shadow), len(shadow)),
+                mean=divide(missed - avoided, len(shadow)), states=dict(states),
+                by_reason=grouped(shadow, "hold"), by_regime=grouped(shadow, "regime"))
+
+
 def report(trades, shadow, signals, base_rows, test_rows, cfg, limits):
     stats = metrics(trades)
     equity = peak = cfg["capital"]
@@ -395,9 +427,6 @@ def report(trades, shadow, signals, base_rows, test_rows, cfg, limits):
                           drawdown_pct=100 * (peak - equity) / peak))
     gross = sum(t["gross"] for t in trades)
     fees = len(trades) * 2 * cfg["fee"]
-    targets = sum(s.get("shadow_status") is not None for s in signals)
-    avoided = -sum(t["net"] for t in shadow if t["net"] < 0)
-    missed = sum(t["net"] for t in shadow if t["net"] > 0)
     base_mix, test_mix = mix(base_rows, cfg, limits), mix(test_rows, cfg, limits)
     before, after = base_mix["HIGH_VOL"], test_mix["HIGH_VOL"]
     return dict(performance=dict(stats, return_pct=100 * stats["net"] / cfg["capital"],
@@ -412,11 +441,4 @@ def report(trades, shadow, signals, base_rows, test_rows, cfg, limits):
                 environment=dict(baseline=base_mix, test=test_mix,
                                  high_vol_warning=bool(before and after is not None and after >= 2 * before),
                                  high_vol_change_pp=after - before if None not in (after, before) else None),
-                shadow=dict(held=sum((s["primary"] or "").startswith("HOLD_") for s in signals),
-                            targets=targets, completed=len(shadow),
-                            completion_pct=divide(100 * len(shadow), targets),
-                            avoided=avoided, missed=missed, net_effect=avoided - missed,
-                            loss_pct=divide(100 * sum(t["net"] < 0 for t in shadow), len(shadow)),
-                            mean=divide(missed - avoided, len(shadow)),
-                            states=dict(Counter(s["shadow_status"] for s in signals if "shadow_status" in s)),
-                            by_reason=grouped(shadow, "hold"), by_regime=grouped(shadow, "regime")))
+                shadow=shadow_report(shadow, signals))
