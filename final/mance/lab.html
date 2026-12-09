@@ -105,7 +105,7 @@ table{border-collapse:collapse;width:100%;font-size:.9rem}th,td{padding:.55rem;t
 <div id="live-cards" class="cards grid"></div>
 </section>
 <section>
-<h2>보류 규칙의 영향</h2>
+<h2>섀도잉 · 보류 규칙의 영향</h2>
 <div id="live-entry-summary" class="cards grid"></div>
 <div id="live-entry-reasons" class="scroll"></div>
 <p id="live-comparison-note" class="muted">운용 시작 대기 중</p>
@@ -145,18 +145,20 @@ table{border-collapse:collapse;width:100%;font-size:.9rem}th,td{padding:.55rem;t
 </div>
 <p id="prompt-copy-status" class="prompt-status" role="status"></p>
 <label id="prompt-fallback" hidden>분석 프롬프트<textarea id="prompt-text" rows="6" readonly></textarea></label>
-<p id="report-period" class="muted"></p><p id="report-note" class="warning" hidden></p>
+<p id="report-period" class="muted"></p>
 <div class="cards grid" id="performance"></div>
 <p><button id="show-strategy-report" type="button">전략 상세 보기</button></p>
 <h3>일별 결과</h3><p class="muted">거래를 마친 날짜(KST)에 손익을 집계합니다.</p>
 <div id="daily-results" class="scroll"></div>
 <h3>누적 순손익</h3><canvas id="curve" width="900" height="220" role="img" aria-label="누적 순손익"></canvas>
-<h3>보류 규칙의 영향</h3>
+<p><a id="report-trades-link" href="#trades-page">가격 차트에서 개별 거래 보기</a></p>
+</section>
+<section id="report-shadow" hidden>
+<h2>섀도잉 · 보류 규칙의 영향</h2>
 <div class="cards grid" id="report-entry-summary"></div>
 <div id="report-entry-reasons" class="scroll"></div>
 <p id="report-comparison-note" class="muted"></p>
 <div id="report-rule-comparison" class="scroll"></div>
-<p><a id="report-trades-link" href="#trades-page">가격 차트에서 개별 거래 보기</a></p>
 </section>
 <section id="strategy-report" hidden>
 <h2 tabindex="-1" id="strategy-report-heading">전략 상세</h2>
@@ -330,8 +332,13 @@ function drawTrades() {
  get("trade-detail").textContent = selected ?
    sideName(selected) + " · 진입 " + kst(selected.entered) + " @ " + selected.entry +
    " · 청산 " + kst(selected.exit_bar) + " @ " + selected.exit + " · 순손익 " + usd(selected.net) : "";
- priceChart(bars.filter(bar => bar.at.startsWith(day.value) && day.value)
-   .sort((a,b) => a.at.localeCompare(b.at)), trades);
+ const dailyBars = bars.filter(bar => day.value && bar.at.startsWith(day.value))
+   .sort((a,b) => a.at.localeCompare(b.at));
+ priceChart(dailyBars, trades);
+ if (!run) get("chart-status").textContent = "표시할 실행을 선택하세요.";
+ else if (!dailyBars.length) get("chart-status").textContent = "선택한 실행에 표시할 5분봉 시세가 없습니다.";
+ else if (!trades.some(trade => trade.entered.startsWith(day.value) || trade.exit_bar.startsWith(day.value)))
+   get("chart-status").textContent = "5분봉 시세가 표시됩니다. 이날 표시할 진입·청산 체결은 없습니다.";
 }
 
 function priceChart(bars, trades, {canvasId="price-chart", statusId="chart-status", positions=[]}={}) {
@@ -653,8 +660,6 @@ function display(run) {
  const r = run.report, p = r.performance;
  const [first,last] = run.periods.test;
  get("report-period").textContent = "시험 기간 " + first + " ~ " + last + " (KST)";
- get("report-note").hidden = run.status !== "INCOMPLETE";
- get("report-note").textContent = "시세나 청산 기록이 일부 빠져 있어 확인된 결과만 집계했습니다.";
  cards("performance", [["순손익",usd(p.net)],["수익률",pct(p.return_pct)],["완료 거래",p.count + "건"],
    ["수익 거래 비율",p.count ? pct(p.win_pct) : "완료 거래 없음"],
    ["최대낙폭",usd(p.mdd) + " (" + pct(p.mdd_pct) + ")"],["거래비용",usd(p.cost)]]);
@@ -677,6 +682,7 @@ function display(run) {
  else get("daily-results").textContent = "일별 결과를 표시할 거래 기록이 없습니다.";
  curve(points,"curve","누적 순손익");
  showRuleComparison(run,"report");
+ get("report-shadow").hidden = false;
  showStrategyReport(run);
  get("result").hidden = false;
 }
