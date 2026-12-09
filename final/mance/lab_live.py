@@ -6,7 +6,7 @@ from dataclasses import asdict
 from datetime import datetime, timedelta
 
 from .lab import (SHADOW_REASONS, SYMBOL, TICK_VALUE, chart_bar, classification,
-                  close_at, condition, entry_reasons, indicator_rows, metrics,
+                  close_at, comparison_can_enter, comparison_report, condition, entry_reasons, indicator_rows, metrics,
                   position_at, settings, shadow_report, stop_ticks, strategy_name, strategy_should_exit)
 from week05.copper.strategy import Costs, KST, STEP
 
@@ -19,6 +19,7 @@ class Session:
         self.cfg, self.limits, self.day = cfg, limits, day
         self.costs = Costs(cfg["fee"], cfg["slippage"], TICK_VALUE)
         self.positions, self.signals, self.trades, self.shadow_trades, self.events = [], [], [], [], []
+        self.comparison_trades = []
         self.last = self.previous = None
         self.entries = 0
         self.daily_pnl = 0.0
@@ -91,6 +92,11 @@ class Session:
             signal["shadow_status"] = "SHADOW_OPEN"
         else:
             self.entries += 1
+        if (not any(pos.comparison for pos in self.positions)
+                and comparison_can_enter(signal, now, self.cfg)):
+            alternate = position_at(signal, now, reference, self.costs, shadow=True)
+            alternate.comparison = True
+            self.positions.append(alternate)
 
     def on_quote(self, now, quote, *, shutdown=False):
         if quote is None or now.time() > self.cfg["end"]:
@@ -112,7 +118,9 @@ class Session:
                 continue
             trade = close_at(position, now, reference, reason, self.costs)
             self.positions.remove(position)
-            if position.shadow:
+            if position.comparison:
+                self.comparison_trades.append(trade)
+            elif position.shadow:
                 position.signal["shadow_status"] = "SHADOW_CLOSED"
                 self.shadow_trades.append(trade)
             else:
@@ -121,7 +129,8 @@ class Session:
 
     def snapshot(self):
         pending = [dict(id=p.signal["id"], shadow=p.shadow, side=p.signal["side"],
-                        fill=p.fill, stop=p.stop, entered=p.entered.isoformat()) for p in self.positions]
+                        fill=p.fill, stop=p.stop, entered=p.entered.isoformat())
+                   for p in self.positions if not p.comparison]
         return dict(mode="live_virtual", symbol=SYMBOL, day=self.day.isoformat(),
                     updated=datetime.now(KST).isoformat(), status=self.state,
                     stream=self.stream_state, rest_ok=self.rest_ok,
@@ -132,6 +141,9 @@ class Session:
                     forming_bar=self.forming_bar,
                     shadow=shadow_report(self.shadow_trades, self.signals),
                     signals=self.signals, trades=self.trades, shadow_trades=self.shadow_trades,
+                    comparison_trades=self.comparison_trades,
+                    comparison=comparison_report(self.trades, self.comparison_trades,
+                                                 sum(pos.comparison for pos in self.positions)),
                     events=self.events, thresholds=self.limits,
                     settings={key: value.isoformat() if hasattr(value, "isoformat") else value
                               for key, value in self.cfg.items()})
@@ -223,7 +235,7 @@ async def operate(publish, setup, env_file, stamp, stop_file, deadline, credenti
             run.on_quote(now, quote)
             if now >= forced and not run.positions:
                 last_exit = max((datetime.fromisoformat(trades[-1]["exit_bar"])
-                                 for trades in (run.trades, run.shadow_trades) if trades),
+                                 for trades in (run.trades, run.shadow_trades, run.comparison_trades) if trades),
                                 default=None)
                 if (last_exit is None or boundary(last_exit) in run.bars
                         or now > boundary(last_exit) + STEP + SIGNAL_MAX_AGE):
@@ -291,10 +303,11 @@ async def operate(publish, setup, env_file, stamp, stop_file, deadline, credenti
         if connection is not None:
             connection.close()
         if run.state not in ("FAILED", "INCOMPLETE"):
-            run.state = ("INCOMPLETE" if run.positions or run.gap or not run.observed_live_bars
+            run.state = ("INCOMPLETE" if any(not pos.comparison for pos in run.positions)
+                         or run.gap or not run.observed_live_bars
                          else "COMPLETED")
         for pos in run.positions:
-            if pos.shadow:
+            if pos.shadow and not pos.comparison:
                 pos.signal["shadow_status"] = "SHADOW_INCOMPLETE"
         publish(run.snapshot())
 
@@ -311,7 +324,7 @@ async def operate_week(file, setup, env_file, stamp, started, credentials):
     def publish(status):
         sessions = list(days.values())
         combined = {key: [item for session in sessions for item in session[key]]
-                    for key in ("bars", "signals", "trades", "shadow_trades", "events")}
+                    for key in ("bars", "signals", "trades", "shadow_trades", "comparison_trades", "events")}
         latest = days.get(active_day, {})
         save(file, dict(**combined, mode="live_virtual", symbol=SYMBOL, status=status, name=name,
                         updated=datetime.now(KST).isoformat(), started=started.isoformat(),
@@ -325,6 +338,8 @@ async def operate_week(file, setup, env_file, stamp, started, credentials):
                         forming_bar=latest.get("forming_bar") if status in ("RUNNING", "PAUSED") else None,
                         rest_ok=latest.get("rest_ok"), open_positions=latest.get("open_positions", []),
                         performance=metrics(combined["trades"]),
+                        comparison=comparison_report(combined["trades"], combined["comparison_trades"],
+                                                     sum(session["comparison"]["pending"] for session in sessions)),
                         shadow=shadow_report(combined["shadow_trades"], combined["signals"])))
 
     def update(snapshot):

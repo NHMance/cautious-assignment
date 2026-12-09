@@ -68,6 +68,13 @@ def test_nh_run_is_reproducible_and_shadow_is_independent(monkeypatch, tmp_path)
     assert first["report"] == second["report"]
     assert first["data_sha256"] == second["data_sha256"]
     assert first["shadow_trades"]
+    assert first["comparison_trades"]
+    assert first["comparison"] == second["comparison"]
+    alternate = first["comparison_trades"]
+    assert all(previous["exit_bar"] <= current["entered"]
+               for previous, current in zip(alternate, alternate[1:]))
+    assert first["comparison"]["net_difference"] == pytest.approx(
+        first["report"]["performance"]["net"] - sum(trade["net"] for trade in alternate))
     assert len(first["bars"]) == first["quality"]["test_bars"]
     assert any(trade["hold"] == "HOLD_POSITION" for trade in first["shadow_trades"])
     assert first["report"]["performance"]["net"] == sum(t["net"] for t in first["trades"])
@@ -110,6 +117,8 @@ def test_live_uses_fresh_book_and_does_not_fill_past_signals(spread, stale, prim
     if primary == "HOLD_SPREAD":
         assert not run.trades
         assert run.snapshot()["shadow"]["avoided"] > 0
+        assert len(run.comparison_trades) == 1
+        assert run.snapshot()["comparison"]["performance"]["net"] == run.shadow_trades[0]["net"]
         return
     assert run.trades[0]["reason"] == "EXIT_STOP"
     assert run.trades[0]["exit_reference"] == exit_quote.bid

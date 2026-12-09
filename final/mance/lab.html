@@ -104,6 +104,13 @@ table{border-collapse:collapse;width:100%;font-size:.9rem}th,td{padding:.55rem;t
 <p id="live-error" class="warning" role="status" hidden></p>
 <div id="live-cards" class="cards grid"></div>
 </section>
+<section>
+<h2>보류 규칙의 영향</h2>
+<div id="live-entry-summary" class="cards grid"></div>
+<div id="live-entry-reasons" class="scroll"></div>
+<p id="live-comparison-note" class="muted">운용 시작 대기 중</p>
+<div id="live-rule-comparison" class="scroll"></div>
+</section>
 <section class="chart-panel">
 <h2>실시간 가격과 체결</h2>
 <p class="muted"><span class="up">■ 상승</span> <span class="down">■ 하락</span> · 반투명 봉은 진행 중 · ▲ 진입 · ◆ 청산</p>
@@ -144,9 +151,11 @@ table{border-collapse:collapse;width:100%;font-size:.9rem}th,td{padding:.55rem;t
 <h3>일별 결과</h3><p class="muted">거래를 마친 날짜(KST)에 손익을 집계합니다.</p>
 <div id="daily-results" class="scroll"></div>
 <h3>누적 순손익</h3><canvas id="curve" width="900" height="220" role="img" aria-label="누적 순손익"></canvas>
-<h3>거래를 보류한 결과</h3>
-<p id="shadow-note" class="muted"></p>
-<div class="cards grid" id="shadow"></div>
+<h3>보류 규칙의 영향</h3>
+<div class="cards grid" id="report-entry-summary"></div>
+<div id="report-entry-reasons" class="scroll"></div>
+<p id="report-comparison-note" class="muted"></p>
+<div id="report-rule-comparison" class="scroll"></div>
 <p><a id="report-trades-link" href="#trades-page">가격 차트에서 개별 거래 보기</a></p>
 </section>
 <section id="strategy-report" hidden>
@@ -472,6 +481,46 @@ function table(id, headers, rows) {
  }
  get(id).replaceChildren(element);
 }
+const entryReasonNames = {
+ HOLD_POSITION:"기존 포지션 보유", HOLD_DAILY_LOSS:"일일 손실 한도",
+ HOLD_MAX_TRADES:"하루 진입 횟수 한도", HOLD_HIGH_VOL:"고변동성",
+ HOLD_BUDGET:"거래당 위험 한도", HOLD_SPREAD:"매수·매도 호가 차이",
+ HOLD_STALE:"유효 호가 없음", HOLD_DATA:"필수 데이터 부족", HOLD_ENTRY_TIME:"진입 가능 시간 외",
+ EXPIRED_MISSING_BAR:"다음 봉 누락으로 만료", EXPIRED_TEST_END:"시험 종료로 만료"
+};
+function showRuleComparison(run, target) {
+ const signals = run.signals || [];
+ const counts = new Map();
+ for (const signal of signals) {
+   if (signal.primary) counts.set(signal.primary,(counts.get(signal.primary) || 0) + 1);
+ }
+ const entered = signals.filter(signal => !signal.primary).length;
+ const held = signals.length - entered;
+ cards(target + "-entry-summary", [["전체 진입 신호",signals.length + "건"],
+   ["기본 운용 진입",entered + "건"],["진입하지 않은 신호",held + "건"],
+   ["미진입 비율",signals.length ? pct(100 * held / signals.length) : "진입 신호 없음"]]);
+ const rejected = get(target + "-entry-reasons");
+ rejected.hidden = !counts.size;
+ if (counts.size) table(rejected.id,["대표 미진입 사유","신호 수"],
+   [...counts].sort((a,b) => b[1]-a[1]).map(([reason,count]) =>
+     [entryReasonNames[reason] || reason,count + "건"]));
+ const note = get(target + "-comparison-note");
+ const results = get(target + "-rule-comparison");
+ results.hidden = !run.comparison;
+ if (!run.comparison) {
+   note.textContent = "이 실행에는 비교 기록이 없습니다. 새 실행부터 두 경우의 손익을 비교할 수 있습니다.";
+   return;
+ }
+ const base = run.report?.performance || run.performance;
+ const alternate = run.comparison.performance;
+ note.textContent = "같은 진입 신호를 사용하고, 비교 운용은 위험 한도·고변동성·횟수·스프레드에 따른 진입 보류를 뺍니다. 두 경우 모두 한 번에 1계약을 보유하며, 같은 청산 규칙과 비용을 적용합니다. 순손익은 청산된 거래만 반영합니다." +
+   (run.comparison.pending ? " 비교 운용에서 청산 손익이 아직 확정되지 않은 거래가 " +
+     run.comparison.pending + "건 있습니다." : "");
+ table(results.id,["항목","보류 규칙 적용","보류 규칙 제외","차이 (적용 − 제외)"],[
+   ["완료 거래",base.count + "건",alternate.count + "건",(base.count-alternate.count) + "건"],
+   ["순손익",usd(base.net),usd(alternate.net),usd(run.comparison.net_difference)]
+ ]);
+}
 function curve(points, canvasId="curve", label="누적 실현 자산") {
  const canvas = get(canvasId), ctx = canvas.getContext("2d");
  const values = points.map(p => p.equity);
@@ -601,7 +650,7 @@ function display(run) {
    drawSidebarBacktests();
    drawTrades();
  }
- const r = run.report, p = r.performance, s = r.shadow;
+ const r = run.report, p = r.performance;
  const [first,last] = run.periods.test;
  get("report-period").textContent = "시험 기간 " + first + " ~ " + last + " (KST)";
  get("report-note").hidden = run.status !== "INCOMPLETE";
@@ -627,11 +676,7 @@ function display(run) {
  if (rows.length) table("daily-results",["날짜","완료 거래","수익 거래","순손익","누적 순손익"],rows);
  else get("daily-results").textContent = "일별 결과를 표시할 거래 기록이 없습니다.";
  curve(points,"curve","누적 순손익");
- get("shadow-note").textContent = s.completed ?
-   "보류한 " + s.held + "건 중 가상 청산까지 확인된 " + s.completed + "건의 결과입니다." :
-   "가상 청산까지 확인된 보류 신호가 없습니다.";
- get("shadow").hidden = !s.completed;
- if (s.completed) cards("shadow",[["회피한 가상 손실",usd(s.avoided)],["놓친 가상 수익",usd(s.missed)]]);
+ showRuleComparison(run,"report");
  showStrategyReport(run);
  get("result").hidden = false;
 }
@@ -679,14 +724,12 @@ async function refreshLive() {
  liveButtons();
  if (!run) return;
  if (get("trade-source").value === "live") drawTrades();
- const p = run.performance || {}, s = run.shadow || {};
+ const p = run.performance || {};
  cards("live-cards", [["상태",statuses[run.status] || run.status],["시작 (KST)",kst(run.started)],
    ["예정 종료 (KST)",kst(run.deadline)],["최근 확정봉 (KST)",kst(run.last_bar)],
    ["실시간 연결",run.stream ?? "—"],
-   ["기본 완료 거래",p.count ?? 0],["실시간 가상 순손익",usd(p.net)],
-   ["전체 보류",s.held ?? 0],["가상 추적 완료",(s.completed ?? 0) + " / " + (s.targets ?? 0)],
-   ["회피한 가상 손실",usd(s.avoided)],["놓친 가상 수익",usd(s.missed)],
-   ["보류 판단 순효과",usd(s.net_effect)]]);
+   ["기본 완료 거래",p.count ?? 0],["기본 체결 순손익",usd(p.net)]]);
+ showRuleComparison(run,"live");
  get("live-days").hidden = !run.sessions?.length;
  if (run.sessions?.length) table("live-days",["운용일 (KST)","상태","남은 가상 포지션"],
    run.sessions.map(session => [session.day,statuses[session.status] || session.status,session.open_count]));
@@ -715,13 +758,14 @@ async function refreshLive() {
  get("live-curve").hidden = !pnl.length;
  get("live-curve-status").hidden = !!pnl.length;
  if (pnl.length) curve(pnl,"live-curve","누적 실현손익");
- const completed = [...trades.map(t=>["기본",t]), ...(run.shadow_trades || []).map(t=>["가상 추적",t])]
+ const completed = [...trades.map(t=>["기본",t]), ...(run.comparison_trades || []).map(t=>["보류 규칙 제외",t])]
    .sort((a,b) => b[1].exit_bar.localeCompare(a[1].exit_bar));
  table("live-trades",["종류","방향","진입 시각 KST","진입가","청산 시각 KST","청산가","청산 사유","순손익"],
    completed.map(([kind,t])=>[kind,sideName(t),kst(t.entered),t.entry,kst(t.exit_bar),t.exit,t.reason,usd(t.net)]));
- table("live-signals",["시각 KST","방향","보류 사유","추가 사유","가상 추적"],
+ table("live-signals",["시각 KST","방향","보류 사유","추가 사유"],
    (run.signals || []).filter(s=>s.primary).slice(-100).reverse().map(
-     s=>[kst(s.at),sideName(s),s.primary,s.additional?.join(", "),s.shadow_status]));
+     s=>[kst(s.at),sideName(s),entryReasonNames[s.primary] || s.primary,
+         s.additional?.map(reason => entryReasonNames[reason] || reason).join(", ")]));
  table("live-events",["시각 KST","이벤트","상태 / 오류"],
    events.slice(-100).reverse().map(e=>[kst(e.at),e.kind,liveErrors[e.kind] || e.event || e.error_type]));
 }

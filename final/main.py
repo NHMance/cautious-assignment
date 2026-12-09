@@ -33,15 +33,17 @@ def prompt(run):
     context = {key: run[key] for key in ("mode", "symbol", "contract", "periods", "settings",
                                          "thresholds", "status", "quality", "report")}
     context["report"] = {k: v for k, v in context["report"].items() if k != "equity"}
+    context["comparison_without_entry_filters"] = run["comparison"]
     context["allowed_settings"] = FIELDS
     payload = json.dumps(context, ensure_ascii=False, indent=2).replace(": null", ': "N/A"')
     return ("너는 선물 시스템트레이딩 전략을 검토하는 퀀트 분석가야. 아래 결과를 바탕으로 "
             "수익성, 최대낙폭, 국면·시간대·청산 사유별 손실, 거래비용 민감도와 "
-            "Shadow Trading의 회피 손실 및 놓친 수익을 검토해 줘.\n"
+            "보류 규칙 적용·제외의 체결 수와 순손익 차이를 검토해 줘. "
+            "두 운용은 같은 진입 신호·동시 1계약·청산 규칙·비용을 사용해.\n"
             "확인된 사실과 추론을 구분하고 표본이나 정보가 부족하면 결론을 유보해 줘. "
             "허용 범위 내 설정 실험값을 최대 3개 제안하고 근거, 부작용, 독립 기간 검증 방법을 "
             "설명해 줘. R1~R6 해제나 사용자 위험 한도 확대는 제안하지 말아 줘. "
-            "Shadow 손익은 가상 추적 결과이며 과거 성과는 미래 수익을 보장하지 않아.\n\n"
+            "개별 보류 신호 추적 합계와 독립 비교 운용의 손익을 구분해 줘.\n\n"
             "설정 허용 범위 배열은 [기본값, 최솟값, 최댓값, 입력 단위] 순서야.\n" + payload)
 
 

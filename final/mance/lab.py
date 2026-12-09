@@ -13,7 +13,7 @@ from .indicators import IndicatorSeries
 SYMBOL = "HGH27"
 TICK_VALUE = 12.50
 MULTIPLIER = 25_000
-VERSION = "1.1"
+VERSION = "1.2"
 # default, minimum, maximum, increment (zero means unrestricted)
 FIELDS = {
     "fast": (9, 3, 20, 1), "slow": (21, 10, 60, 1),
@@ -159,6 +159,7 @@ class Position:
     stop: float
     shadow: bool
     exit_pending: bool = False
+    comparison: bool = False
 
 
 def open_position(signal, bar, costs, shadow):
@@ -229,6 +230,11 @@ def entry_reasons(signal, at, cfg, limits, costs, daily_pnl, entries, occupied, 
     ) if blocked]
 
 
+def comparison_can_enter(signal, at, cfg):
+    return (cfg["start"] <= at.time() < cfg["cutoff"]
+            and signal["stop_ticks"] is not None and signal["relative_atr"] is not None)
+
+
 def simulate(bars, cfg, warmup, baseline, test):
     if not warmup < baseline[0] <= baseline[1] < test[0] <= test[1]:
         raise ValueError("워밍업, 기준 기간, 시험 기간을 중복 없이 시간순으로 설정하세요.")
@@ -256,15 +262,18 @@ def simulate(bars, cfg, warmup, baseline, test):
         raise ValueError("시험 운영시간에 기준 ATR과 대조할 수 있는 봉이 없습니다.")
 
     signals, trades, shadow_trades, issues = [], [], [], []
+    comparison_trades = []
     positions, incomplete = [], []
     pending = previous = last_bar = None
     daily_pnl = total = 0.0
     entries = 0
     unresolved = False
+    comparison_unresolved = False
     for bar, row in test_rows:
         if last_bar is None or bar.start.date() != last_bar.start.date():
             daily_pnl, entries = 0.0, 0
             unresolved = False
+            comparison_unresolved = False
         gap = last_bar is not None and bar.start != last_bar.end
         if gap:
             if last_bar.start.date() == bar.start.date():
@@ -277,6 +286,8 @@ def simulate(bars, cfg, warmup, baseline, test):
             previous = None
             unresolved = unresolved or (last_bar.start.date() == bar.start.date()
                                         and any(not pos.shadow for pos in positions))
+            comparison_unresolved = comparison_unresolved or (last_bar.start.date() == bar.start.date()
+                                    and any(pos.comparison for pos in positions))
             incomplete.extend(positions)
             positions.clear()
         occupied = any(not pos.shadow for pos in positions)
@@ -290,6 +301,11 @@ def simulate(bars, cfg, warmup, baseline, test):
                 reasons = entry_reasons(signal, bar.start, cfg, limits, costs, daily_pnl, entries,
                                         occupied, cfg["capital"] + total, unresolved)
                 signal.update(primary=reasons[0] if reasons else None, additional=reasons[1:])
+                if (not comparison_unresolved and not any(pos.comparison for pos in positions)
+                        and comparison_can_enter(signal, bar.start, cfg)):
+                    alternate = open_position(signal, bar, costs, shadow=True)
+                    alternate.comparison = True
+                    positions.append(alternate)
                 if not reasons or reasons[0] in SHADOW_REASONS:
                     shadow = bool(reasons)
                     positions.append(open_position(signal, bar, costs, shadow))
@@ -310,7 +326,9 @@ def simulate(bars, cfg, warmup, baseline, test):
                     positions.remove(pos)
                 continue
             positions.remove(pos)
-            if pos.shadow:
+            if pos.comparison:
+                comparison_trades.append(trade)
+            elif pos.shadow:
                 shadow_trades.append(trade)
                 pos.signal["shadow_status"] = "SHADOW_CLOSED"
             else:
@@ -339,6 +357,8 @@ def simulate(bars, cfg, warmup, baseline, test):
             pending["shadow_status"] = "SHADOW_SKIPPED"
     incomplete.extend(positions)
     for pos in incomplete:
+        if pos.comparison:
+            continue
         if pos.shadow:
             pos.signal["shadow_status"] = "SHADOW_INCOMPLETE"
         issues.append(dict(code="SHADOW_INCOMPLETE" if pos.shadow else "POSITION_INCOMPLETE",
@@ -353,13 +373,17 @@ def simulate(bars, cfg, warmup, baseline, test):
                 periods=dict(warmup=warmup.isoformat(),
                              baseline=[d.isoformat() for d in baseline],
                              test=[d.isoformat() for d in test]),
-                status="INCOMPLETE" if incomplete or any(i["code"] == "MISSING_BARS" for i in issues)
+                status="INCOMPLETE" if any(not p.comparison for p in incomplete)
+                    or any(i["code"] == "MISSING_BARS" for i in issues)
                 else "COMPLETED",
                 quality=dict(test_bars=len(test_rows), baseline_bars=len(base_rows),
                              first=test_rows[0][0].start.isoformat(),
                              last=test_rows[-1][0].end.isoformat(), issues=issues),
                 bars=[chart_bar(bar) for bar, _ in test_rows],
                 signals=signals, trades=trades, shadow_trades=shadow_trades,
+                comparison_trades=comparison_trades,
+                comparison=comparison_report(trades, comparison_trades,
+                                             sum(p.comparison for p in incomplete)),
                 report=report(trades, shadow_trades, signals, base_rows, test_rows, cfg, limits))
 
 
@@ -381,6 +405,12 @@ def metrics(trades):
                 mean=divide(sum(values), len(values)), mean_win=gain, mean_loss=loss,
                 payoff=divide(gain, loss) if gain is not None else None,
                 profit_factor=divide(sum(wins), sum(losses)))
+
+
+def comparison_report(trades, comparison_trades, pending):
+    reference = metrics(comparison_trades)
+    return dict(performance=reference, pending=pending,
+                net_difference=sum(trade["net"] for trade in trades) - reference["net"])
 
 
 def grouped(trades, key):
