@@ -1,4 +1,4 @@
-# 7–8주차 · 최종 프로젝트 — NH MANCE LAB
+# 7주차 · 최종 프로젝트 1 — NH MANCE LAB
 
 **NH선물 REST API Pioneer 1기 · Team 05 NH망스**
 
@@ -44,10 +44,10 @@
 
 ### 2-1. NH 모의 환경으로 백테스트
 
-NH 모의 환경 인증을 설정한 뒤 저장소 루트에서 Python 3.11 이상으로 다음 명령을 실행하고 [로컬 화면](http://127.0.0.1:8765/)을 엽니다. `final/`에서 직접 실행할 때는 `python main.py`를 사용합니다.
+NH 모의 환경 인증을 설정한 뒤 저장소 루트에서 Python 3.11 이상으로 다음 명령을 실행하고 [로컬 화면](http://127.0.0.1:8765/)을 엽니다. `week07/`에서 직접 실행할 때는 `python main.py`를 사용합니다.
 
 ```powershell
-python final/main.py
+python week07/main.py
 ```
 
 1. 전략과 프리셋을 선택합니다. 예시로 초기자본 10,000 USD, 거래당 위험 한도 350 USD, 일일 손실 한도 1,000 USD를 입력합니다.
@@ -56,10 +56,10 @@ python final/main.py
 
 ### 2-2. NH 시세 조회와 실시간 가상 운용
 
-[환경 변수 예시](.env.example)를 `final/.env`로 복사하고 NH 모의 환경 해외 시세 앱 키와 Secret을 설정합니다. 기존 환경 파일은 `--env-file`로 지정할 수 있습니다.
+[환경 변수 예시](.env.example)를 `week07/.env`로 복사하고 NH 모의 환경 해외 시세 앱 키와 Secret을 설정합니다. 기존 환경 파일은 `--env-file`로 지정할 수 있습니다.
 
 ```powershell
-uv run --project final python final/main.py
+uv run --project week07 python week07/main.py
 ```
 
 NH 분봉의 시각 표기가 종료 기준이면 `--bar-stamp end`를 추가합니다.
@@ -73,7 +73,7 @@ NH 분봉의 시각 표기가 종료 기준이면 `--bar-stamp end`를 추가합
 ### 2-3. 테스트
 
 ```powershell
-uv run --project final pytest final/tests
+uv run --project week07 pytest week07/tests
 ```
 
 ## 3. 전략과 매매 계획
@@ -152,9 +152,9 @@ C를 기본 템플릿으로 사용하며 중립 국면에서는 신규 진입을
 | --- | --- |
 | 실행 환경 | Python 3.11 이상 · 로컬 웹 서버 · 브라우저 |
 | NH 연동 환경 | NH 해외선물 모의 환경 · `httpx`, `websockets` 등 [프로젝트 의존성](pyproject.toml) |
-| 백테스트 기록 | `final/results/lab-runs/` |
-| 실시간 운용 기록 | `final/results/lab-runs/live/` |
-| 인증 설정 | 로컬 `final/.env` 또는 `--env-file`로 지정한 파일 |
+| 백테스트 기록 | `week07/results/lab-runs/` |
+| 실시간 운용 기록 | `week07/results/lab-runs/live/` |
+| 인증 설정 | 로컬 `week07/.env` 또는 `--env-file`로 지정한 파일 |
 
 ## 6. 7주차 진행 상황과 검증 결과
 
